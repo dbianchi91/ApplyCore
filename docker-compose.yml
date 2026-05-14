@@ -1,0 +1,368 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+      POSTGRES_USER: applycore
+      POSTGRES_DB: applycore
+    secrets:
+      - pg_password
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U applycore"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: applycore
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo_password
+    secrets:
+      - mongo_password
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: sh -c 'exec redis-server --requirepass "$(cat /run/secrets/redis_password)"'
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$(cat /run/secrets/redis_password)\" ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    secrets:
+      - redis_password
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS_FILE: /run/secrets/rabbitmq_password
+    secrets:
+      - rabbitmq_password
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  aspire-dashboard:
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:9.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18888:18888"
+      - "127.0.0.1:18890:18890"
+    environment:
+      DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+
+  identity-service:
+    build:
+      context: ./src
+      dockerfile: Services/IdentityService/Api/Dockerfile
+    ports:
+      - "127.0.0.1:5001:8080"
+    environment:
+      - ConnectionStrings__Database=Host=postgres;Port=5432;Database=identity_db;Username=applycore;Password_File=/run/secrets/pg_password
+      - ConnectionStrings__Redis=redis:6379,password=${REDIS_PASSWORD}
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      aspire-dashboard: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  api-gateway:
+    build:
+      context: ./src
+      dockerfile: ApiGateway/Dockerfile
+    ports:
+      - "127.0.0.1:5000:8080"
+    environment:
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      identity-service: { condition: service_healthy }
+      aspire-dashboard: { condition: service_started }
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  startup-registry-service:
+    build:
+      context: ./src
+      dockerfile: Services/StartupRegistryService/Api/Dockerfile
+    ports:
+      - "127.0.0.1:5002:8080"
+    environment:
+      - ConnectionStrings__Database=Host=postgres;Port=5432;Database=startup_registry_db;Username=applycore;Password_File=/run/secrets/pg_password
+      - ConnectionStrings__Redis=redis:6379,password=${REDIS_PASSWORD}
+      - RabbitMq__Host=rabbitmq
+      - RabbitMq__VHost=/
+      - RabbitMq__User=${RABBITMQ_USER}
+      - RabbitMq__Password=${RABBITMQ_PASSWORD}
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      aspire-dashboard: { condition: service_started }
+    restart: unless-stopped
+    secrets:
+      - pg_password
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  incentive-program-service:
+    build:
+      context: ./src
+      dockerfile: Services/IncentiveProgramService/Api/Dockerfile
+    ports:
+      - "127.0.0.1:5003:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - ConnectionStrings__Database=Host=postgres;Port=5432;Database=incentive_programs;Username=applycore;Password_File=/run/secrets/pg_password
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - RabbitMq__Host=rabbitmq
+      - RabbitMq__VHost=/
+      - RabbitMq__User=${RABBITMQ_USER:-applycore}
+      - RabbitMq__Password=${RABBITMQ_PASSWORD}
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      aspire-dashboard:
+        condition: service_started
+    restart: unless-stopped
+    secrets:
+      - pg_password
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  application-service:
+    build:
+      context: ./src
+      dockerfile: Services/ApplicationService/Api/Dockerfile
+    ports:
+      - "127.0.0.1:5004:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - ConnectionStrings__Database=Host=postgres;Port=5432;Database=application_service_db;Username=applycore;Password_File=/run/secrets/pg_password
+      - ConnectionStrings__MongoDb=mongodb://applycore:${MONGO_PASSWORD}@mongodb:27017
+      - MongoDb__Database=application_service
+      - RabbitMq__Host=rabbitmq
+      - RabbitMq__VHost=/
+      - RabbitMq__User=${RABBITMQ_USER:-applycore}
+      - RabbitMq__Password=${RABBITMQ_PASSWORD}
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      aspire-dashboard:
+        condition: service_started
+    restart: unless-stopped
+    secrets:
+      - pg_password
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  evaluation-service:
+    build:
+      context: ./src
+      dockerfile: Services/EvaluationService/Api/Dockerfile
+    ports:
+      - "127.0.0.1:5005:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - ConnectionStrings__Database=Host=postgres;Port=5432;Database=evaluation_service_db;Username=applycore;Password_File=/run/secrets/pg_password
+      - RabbitMq__Host=rabbitmq
+      - RabbitMq__VHost=/
+      - RabbitMq__User=${RABBITMQ_USER:-applycore}
+      - RabbitMq__Password=${RABBITMQ_PASSWORD}
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      aspire-dashboard:
+        condition: service_started
+    restart: unless-stopped
+    secrets:
+      - pg_password
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  disbursement-service:
+    build:
+      context: ./src
+      dockerfile: Services/DisbursementService/Api/Dockerfile
+    ports:
+      - "127.0.0.1:5006:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - ConnectionStrings__Database=Host=postgres;Port=5432;Database=disbursement_service_db;Username=applycore;Password_File=/run/secrets/pg_password
+      - ConnectionStrings__MongoDb=mongodb://applycore:${MONGO_PASSWORD}@mongodb:27017
+      - MongoDb__Database=disbursement_service
+      - ConnectionStrings__Redis=redis:6379,password=${REDIS_PASSWORD}
+      - RabbitMq__Host=rabbitmq
+      - RabbitMq__VHost=/
+      - RabbitMq__User=${RABBITMQ_USER:-applycore}
+      - RabbitMq__Password=${RABBITMQ_PASSWORD}
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      aspire-dashboard:
+        condition: service_started
+    restart: unless-stopped
+    secrets:
+      - pg_password
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  notification-service:
+    build:
+      context: ./src
+      dockerfile: Services/NotificationService/Api/Dockerfile
+    ports:
+      - "127.0.0.1:5007:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT:-Development}
+      - ConnectionStrings__Database=Host=postgres;Port=5432;Database=notification_service_db;Username=applycore;Password_File=/run/secrets/pg_password
+      - RabbitMq__Host=rabbitmq
+      - RabbitMq__VHost=/
+      - RabbitMq__User=${RABBITMQ_USER:-applycore}
+      - RabbitMq__Password=${RABBITMQ_PASSWORD}
+      - Jwt__Secret=${JWT_SECRET}
+      - Jwt__Issuer=applycore
+      - Jwt__Audience=applycore-clients
+      - OpenTelemetry__OtlpEndpoint=http://aspire-dashboard:18890
+      - OpenTelemetry__ServiceVersion=1.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      aspire-dashboard:
+        condition: service_started
+    restart: unless-stopped
+    secrets:
+      - pg_password
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  postgres_data:
+  mongo_data:
+  redis_data:
+  rabbitmq_data:
+
+secrets:
+  pg_password:
+    file: ./secrets/pg_password.txt
+  mongo_password:
+    file: ./secrets/mongo_password.txt
+  redis_password:
+    file: ./secrets/redis_password.txt
+  rabbitmq_password:
+    file: ./secrets/rabbitmq_password.txt

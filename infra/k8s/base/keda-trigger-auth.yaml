@@ -1,0 +1,8 @@
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: keda-asb-trigger-auth
+  namespace: applycore
+spec:
+  podIdentity:
+    provider: azure-workload

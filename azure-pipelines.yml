@@ -1,0 +1,148 @@
+trigger:
+  branches:
+    include:
+      - master
+      - main
+  paths:
+    exclude:
+      - docs/**
+      - '*.md'
+
+pr:
+  branches:
+    include:
+      - master
+      - main
+
+variables:
+  buildConfiguration: 'Release'
+  dotnetVersion: '9.x'
+
+stages:
+
+  # ──────────────────────────────────────────────
+  - stage: Build
+    displayName: 'Build'
+    jobs:
+      - job: BuildSolution
+        displayName: 'Restore & Build'
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UseDotNet@2
+            inputs:
+              version: $(dotnetVersion)
+
+          - script: dotnet restore ApplyCore.sln
+            displayName: 'dotnet restore'
+
+          - script: dotnet build ApplyCore.sln --no-restore -c $(buildConfiguration)
+            displayName: 'dotnet build'
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: '$(Build.SourcesDirectory)'
+              artifact: 'source'
+
+  # ──────────────────────────────────────────────
+  - stage: Test
+    displayName: 'Test'
+    dependsOn: Build
+    jobs:
+
+      - job: UnitTests
+        displayName: 'Unit Tests'
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UseDotNet@2
+            inputs:
+              version: $(dotnetVersion)
+
+          - script: dotnet restore ApplyCore.sln
+            displayName: 'dotnet restore'
+
+          - script: |
+              dotnet test ApplyCore.sln \
+                --no-restore \
+                --filter "Category!=Integration" \
+                --logger "trx;LogFileName=unit-results.trx" \
+                --results-directory $(Agent.TempDirectory)/TestResults
+            displayName: 'Run unit tests'
+            env:
+              JWT_SECRET: $(JWT_SECRET)
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: 'VSTest'
+              testResultsFiles: '$(Agent.TempDirectory)/TestResults/*.trx'
+              testRunTitle: 'Unit Tests'
+
+      - job: IntegrationTests
+        displayName: 'Integration Tests'
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UseDotNet@2
+            inputs:
+              version: $(dotnetVersion)
+
+          - script: dotnet restore ApplyCore.sln
+            displayName: 'dotnet restore'
+
+          - script: |
+              dotnet test ApplyCore.sln \
+                --no-restore \
+                --filter "Category=Integration" \
+                --logger "trx;LogFileName=integration-results.trx" \
+                --results-directory $(Agent.TempDirectory)/TestResults \
+                --collect "XPlat Code Coverage" \
+                -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura
+            displayName: 'Run integration tests'
+            env:
+              DOCKER_HOST: unix:///var/run/docker.sock
+
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: 'VSTest'
+              testResultsFiles: '$(Agent.TempDirectory)/TestResults/*.trx'
+              testRunTitle: 'Integration Tests'
+
+          - task: PublishCodeCoverageResults@2
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: '$(Agent.TempDirectory)/TestResults/**/coverage.cobertura.xml'
+              failIfCoverageEmpty: false
+
+  # ──────────────────────────────────────────────
+  - stage: SecurityScan
+    displayName: 'Security Scan'
+    dependsOn: Build
+    jobs:
+      - job: VulnerabilityCheck
+        displayName: 'Check vulnerable packages'
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UseDotNet@2
+            inputs:
+              version: $(dotnetVersion)
+
+          - script: dotnet restore ApplyCore.sln
+            displayName: 'dotnet restore'
+
+          - script: |
+              dotnet list ApplyCore.sln package --vulnerable --include-transitive 2>&1 | tee $(Build.ArtifactStagingDirectory)/vulnerability-report.txt
+              if grep -q "has the following vulnerable packages" $(Build.ArtifactStagingDirectory)/vulnerability-report.txt; then
+                echo "##vso[task.logissue type=error]Vulnerable NuGet packages detected. See vulnerability-report.txt artifact."
+                exit 1
+              fi
+            displayName: 'Scan for vulnerable packages'
+
+          - task: PublishPipelineArtifact@1
+            condition: always()
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/vulnerability-report.txt'
+              artifact: 'vulnerability-report'

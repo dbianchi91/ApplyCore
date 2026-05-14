@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+bases:
+  - ../../base
+
+images:
+  - name: applycore/application-service
+    newTag: "latest"
+  - name: applycore/evaluation-service
+    newTag: "latest"
+  - name: applycore/disbursement-service
+    newTag: "latest"

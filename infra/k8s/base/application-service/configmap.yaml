@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: application-service-config
+  namespace: applycore
+data:
+  ASPNETCORE_ENVIRONMENT: "Production"
+  Jwt__Issuer: "applycore"
+  Jwt__Audience: "applycore-clients"
